@@ -14,6 +14,7 @@ Docs: docs/scatter_on_plane.md in the AMP Tools repository.
 
 import math
 
+import bmesh
 import bpy
 
 from . import _common
@@ -22,7 +23,9 @@ from ._common import sock, set_menu
 GROUP_NAME = "Scatter on Plane"
 # Bump when the node tree changes, so files built with an older version get
 # their node group rebuilt (existing modifiers keep their settings).
-GROUP_VERSION = 3
+GROUP_VERSION = 4
+# face attribute (int 0/1) holding the faces saved by clicking the button in Edit Mode
+AREA_ATTR = "amp_scatter_area"
 
 
 def get_or_build_group():
@@ -55,7 +58,8 @@ def build_group(name=GROUP_NAME):
     inp("Collection", "NodeSocketCollection", desc="Objects to scatter (random pick per copy)")
     dist_sock = inp("Distribution", "NodeSocketMenu",
                     desc="Random: never closer than Minimum Distance. Grid: regular grid with optional jitter. "
-                         "Density: purely random, a number of copies per square unit")
+                         "Density: purely random, a number of copies per square unit. "
+                         "Packed: random, spaced by the scattered object's own size so copies never overlap")
     inp("Minimum Distance", "NodeSocketFloat", 1.0, 0.001, 1e6,
         "Random: copies are never closer than this", subtype="DISTANCE")
     inp("Grid Spacing", "NodeSocketFloat", 1.0, 0.001, 1e6, "Grid: distance between grid points", subtype="DISTANCE")
@@ -75,6 +79,17 @@ def build_group(name=GROUP_NAME):
     inp("Random Scale", "NodeSocketFloat", 0.0, 0.0, 1.0, "0 = uniform, 1 = scale varies from 0 to 2x", subtype="FACTOR")
     inp("Keep Surface", "NodeSocketBool", True, desc="Also output the surface the copies are scattered on")
     inp("Realize", "NodeSocketBool", False, desc="Convert copies to real geometry")
+    # added in group version 4: created last so older sockets keep their
+    # identifiers (modifiers keep their values on upgrade), then moved in the UI
+    sel_sock = inp("Selected Faces Only", "NodeSocketBool", False,
+                   desc="Only scatter on the faces saved as the scatter area: select faces in Edit Mode "
+                        "and click Scatter on Plane to save them")
+    gap_sock = inp("Gap", "NodeSocketFloat", 0.0, 0.0, 1e6,
+                   "Packed: extra space between copies on top of their own size", subtype="DISTANCE")
+    order = [i.name for i in itf.items_tree]
+    itf.move(sel_sock, order.index("Distribution"))
+    order = [i.name for i in itf.items_tree]
+    itf.move(gap_sock, order.index("Density") + 1)
     itf.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
 
     N, L = ng.nodes, ng.links
@@ -105,14 +120,34 @@ def build_group(name=GROUP_NAME):
     GI = gi.outputs
     surface = sock(GI, "Geometry")
 
+    # ---- Where copies may go: everywhere, or only the saved scatter area
+    area_attr = node("GeometryNodeInputNamedAttribute", -1800, 900, data_type="BOOLEAN")
+    sock(area_attr.inputs, "Name").default_value = AREA_ATTR
+    area_sw = node("GeometryNodeSwitch", -1600, 900, input_type="BOOLEAN")
+    link(sock(GI, "Selected Faces Only"), area_sw.inputs["Switch"])
+    area_sw.inputs["False"].default_value = True
+    link(sock(area_attr.outputs, "Attribute", "BOOLEAN"), area_sw.inputs["True"])
+    area = area_sw.outputs[0]
+
+    # Safety cap: never ask for more than ~1M candidate points per surface,
+    # however small the distance (a tiny distance would otherwise freeze Blender)
+    area_stat = node("GeometryNodeAttributeStatistic", -1800, 750, data_type="FLOAT", domain="FACE")
+    link(surface, area_stat.inputs["Geometry"])
+    link(node("GeometryNodeInputMeshFaceArea", -1950, 750).outputs[0], sock(area_stat.inputs, "Attribute", "VALUE"))
+    max_density = math_("DIVIDE", -1650, 750, 1.0e6, math_("MAXIMUM", -1700, 700, sock(area_stat.outputs, "Sum"), 1e-6))
+
+    def capped(density, x, y):
+        return math_("MINIMUM", x, y, density, max_density)
+
     # ---- Random: Poisson disk, never closer than Minimum Distance
     poisson = node("GeometryNodeDistributePointsOnFaces", -1300, 600)
     set_menu(poisson, "distribute_method", "Distribute Method", "Poisson")
     link(surface, poisson.inputs["Mesh"])
+    link(area, sock(poisson.inputs, "Selection"))
     link(sock(GI, "Minimum Distance"), sock(poisson.inputs, "Distance Min"))
     # enough candidates to fill the area: 4 per minimum-distance square
     d = math_("MAXIMUM", -1550, 500, sock(GI, "Minimum Distance"), 0.001)
-    link(math_("DIVIDE", -1450, 450, 4.0, math_("MULTIPLY", -1500, 400, d, d)), sock(poisson.inputs, "Density Max"))
+    link(capped(math_("DIVIDE", -1450, 450, 4.0, math_("MULTIPLY", -1500, 400, d, d)), -1400, 400), sock(poisson.inputs, "Density Max"))
     link(sock(GI, "Seed"), sock(poisson.inputs, "Seed"))
     pts_random = poisson.outputs["Points"]
 
@@ -120,7 +155,8 @@ def build_group(name=GROUP_NAME):
     dens = node("GeometryNodeDistributePointsOnFaces", -1300, 250)
     set_menu(dens, "distribute_method", "Distribute Method", "Random")
     link(surface, dens.inputs["Mesh"])
-    link(sock(GI, "Density"), sock(dens.inputs, "Density"))
+    link(area, sock(dens.inputs, "Selection"))
+    link(capped(sock(GI, "Density"), -1400, 200), sock(dens.inputs, "Density"))
     link(sock(GI, "Seed"), sock(dens.inputs, "Seed"))
     pts_density = dens.outputs["Points"]
 
@@ -236,8 +272,14 @@ def build_group(name=GROUP_NAME):
     link(math_("ADD", 300, -600, size_xyz.outputs["Z"], 2.0), sock(ray.inputs, "Ray Length"))
     # keep hits only, then store the normal, then move onto the surface (each
     # step still evaluates the ray from the lifted position)
+    # a grid point counts only if its ray hits a face inside the area
+    ray.data_type = "BOOLEAN"
+    link(area, sock(ray.inputs, "Attribute", "BOOLEAN"))
+    hit_in_area = node("FunctionNodeBooleanMath", 550, -300, operation="AND")
+    link(ray.outputs["Is Hit"], hit_in_area.inputs[0])
+    link(sock(ray.outputs, "Attribute", "BOOLEAN"), hit_in_area.inputs[1])
     miss = node("FunctionNodeBooleanMath", 600, -350, operation="NOT")
-    link(ray.outputs["Is Hit"], miss.inputs[0])
+    link(hit_in_area.outputs[0], miss.inputs[0])
     keep = node("GeometryNodeDeleteGeometry", 650, -200, domain="POINT")
     link(m2p.outputs["Points"], keep.inputs["Geometry"])
     link(miss.outputs[0], keep.inputs["Selection"])
@@ -254,6 +296,7 @@ def build_group(name=GROUP_NAME):
     dist_sw.enum_items[0].name = "Random"
     dist_sw.enum_items[1].name = "Grid"
     dist_sw.enum_items.new("Density")
+    dist_sw.enum_items.new("Packed")
     link(sock(GI, "Distribution"), dist_sw.inputs["Menu"])
     link(pts_random, dist_sw.inputs["Random"])
     link(pts_grid, dist_sw.inputs["Grid"])
@@ -276,6 +319,40 @@ def build_group(name=GROUP_NAME):
     link(obj_info.outputs["Geometry"], src.inputs["Object"])
     link(coll.outputs[0], src.inputs["Collection"])
     source_sock.default_value = "Object"
+
+    # ---- Packed: Poisson disk spaced by the scattered object's own size.
+    # Bounding sphere around its origin (covers any rotation), at the largest
+    # scale Random Scale can give, plus Gap: copies can never overlap.
+    # (the bounding box node skips instances, so measure a realized copy)
+    src_real = node("GeometryNodeRealizeInstances", 1200, 1000)
+    link(src.outputs[0], src_real.inputs["Geometry"])
+    sbb = node("GeometryNodeBoundBox", 1300, 1000)
+    link(src_real.outputs[0], sbb.inputs["Geometry"])
+    amin = node("ShaderNodeVectorMath", 1450, 1050, operation="ABSOLUTE")
+    link(sbb.outputs["Min"], amin.inputs[0])
+    amax = node("ShaderNodeVectorMath", 1450, 950, operation="ABSOLUTE")
+    link(sbb.outputs["Max"], amax.inputs[0])
+    corner = node("ShaderNodeVectorMath", 1600, 1000, operation="MAXIMUM")
+    link(amin.outputs["Vector"], corner.inputs[0]); link(amax.outputs["Vector"], corner.inputs[1])
+    radius = node("ShaderNodeVectorMath", 1750, 1000, operation="LENGTH")
+    link(corner.outputs["Vector"], radius.inputs[0])
+    max_scale = math_("MULTIPLY", 1750, 900, sock(GI, "Scale"), math_("ADD", 1650, 850, 1.0, sock(GI, "Random Scale")))
+    pack_d = math_("MAXIMUM", 2050, 950,
+                   math_("MULTIPLY_ADD", 1950, 950, math_("MULTIPLY", 1850, 1000, radius.outputs["Value"], 2.0),
+                         max_scale, sock(GI, "Gap")), 0.001)
+    packed = node("GeometryNodeDistributePointsOnFaces", 2200, 950)
+    set_menu(packed, "distribute_method", "Distribute Method", "Poisson")
+    link(surface, packed.inputs["Mesh"])
+    # nothing to place (no Object / empty collection) -> no points at all
+    has_size = math_("GREATER_THAN", 2050, 1100, radius.outputs["Value"], 0.0)
+    pack_sel = node("FunctionNodeBooleanMath", 2150, 1050, operation="AND")
+    link(area, pack_sel.inputs[0]); link(has_size, pack_sel.inputs[1])
+    link(pack_sel.outputs[0], sock(packed.inputs, "Selection"))
+    link(pack_d, sock(packed.inputs, "Distance Min"))
+    link(capped(math_("DIVIDE", 2100, 850, 4.0, math_("MULTIPLY", 2050, 800, pack_d, pack_d)), 2150, 800),
+         sock(packed.inputs, "Density Max"))
+    link(sock(GI, "Seed"), sock(packed.inputs, "Seed"))
+    link(packed.outputs["Points"], dist_sw.inputs["Packed"])
 
     # ---- Orientation: +Z along the stored surface normal, or upright
     # surface normal under each point (no stored attribute, so an empty
@@ -375,8 +452,47 @@ class AMP_OT_scatter_on_plane(bpy.types.Operator):
         return _common.has_mesh_target(context)
 
     def execute(self, context):
-        return _common.add_modifier(self, context, get_or_build_group(), GROUP_NAME,
-                                    "set Object or Collection in the modifier")
+        # In Edit Mode, the faces selected now become the scatter area. In
+        # Object Mode, an object with no area yet gets one covering everything.
+        captured = []
+        for obj in _common.mesh_targets(context):
+            if save_area(obj):
+                captured.append(obj)
+        ng = get_or_build_group()
+        result = _common.add_modifier(self, context, ng, GROUP_NAME,
+                                      "set Object or Collection in the modifier")
+        ident = next(i.identifier for i in ng.interface.items_tree
+                     if i.item_type == "SOCKET" and i.name == "Selected Faces Only")
+        for obj in captured:
+            mod = next(m for m in obj.modifiers if m.type == "NODES" and m.node_group == ng)
+            getattr(mod.properties.inputs, ident).value = True
+        if captured:
+            self.report({"INFO"}, f"Saved the selected faces as the scatter area on {len(captured)} object(s)")
+        return result
+
+
+def save_area(obj):
+    """Store the face selection as AREA_ATTR. Returns True if Edit Mode faces were saved."""
+    me = obj.data
+    if obj.mode == "EDIT":
+        bm = bmesh.from_edit_mesh(me)
+        selected = [f.select for f in bm.faces]
+        if not any(selected):
+            if bm.faces.layers.int.get(AREA_ATTR) is None:
+                layer = bm.faces.layers.int.new(AREA_ATTR)
+                for f in bm.faces:
+                    f[layer] = 1
+                bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
+            return False
+        layer = bm.faces.layers.int.get(AREA_ATTR) or bm.faces.layers.int.new(AREA_ATTR)
+        for f, sel in zip(bm.faces, selected):
+            f[layer] = 1 if sel else 0
+        bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
+        return True
+    if AREA_ATTR not in me.attributes:
+        attr = me.attributes.new(AREA_ATTR, "INT", "FACE")
+        attr.data.foreach_set("value", [1] * len(me.polygons))
+    return False
 
 
 TOOL = {
