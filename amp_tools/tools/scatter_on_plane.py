@@ -6,7 +6,7 @@ the selected mesh, with three ways to control the distance between copies:
 
   Random   random positions, never closer than Minimum Distance
   Grid     a regular grid (Grid Spacing), optionally jittered, projected
-           straight down (local -Z) onto the surface
+           straight onto the surface along the local axis it mostly faces
   Density  pure random, a given number of copies per square unit
 
 Docs: docs/scatter_on_plane.md in the AMP Tools repository.
@@ -22,8 +22,7 @@ from ._common import sock, set_menu
 GROUP_NAME = "Scatter on Plane"
 # Bump when the node tree changes, so files built with an older version get
 # their node group rebuilt (existing modifiers keep their settings).
-GROUP_VERSION = 1
-NORMAL_ATTR = "_amp_scatter_normal"
+GROUP_VERSION = 2
 
 
 def get_or_build_group():
@@ -111,13 +110,6 @@ def build_group(name=GROUP_NAME):
     GI = gi.outputs
     surface = sock(GI, "Geometry")
 
-    def store_normal(geo, normal, x, y):
-        st = node("GeometryNodeStoreNamedAttribute", x, y, data_type="FLOAT_VECTOR", domain="POINT")
-        sock(st.inputs, "Name").default_value = NORMAL_ATTR
-        link(geo, st.inputs["Geometry"])
-        link(normal, sock(st.inputs, "Value", "VECTOR"))
-        return st.outputs[0]
-
     # ---- Random: Poisson disk, never closer than Minimum Distance
     poisson = node("GeometryNodeDistributePointsOnFaces", -1300, 600)
     set_menu(poisson, "distribute_method", "Distribute Method", "Poisson")
@@ -127,7 +119,7 @@ def build_group(name=GROUP_NAME):
     d = math_("MAXIMUM", -1550, 500, sock(GI, "Minimum Distance"), 0.001)
     link(math_("DIVIDE", -1450, 450, 4.0, math_("MULTIPLY", -1500, 400, d, d)), sock(poisson.inputs, "Density Max"))
     link(sock(GI, "Seed"), sock(poisson.inputs, "Seed"))
-    pts_random = store_normal(poisson.outputs["Points"], poisson.outputs["Normal"], -1050, 600)
+    pts_random = poisson.outputs["Points"]
 
     # ---- Density: plain random, Density per square unit
     dens = node("GeometryNodeDistributePointsOnFaces", -1300, 250)
@@ -135,11 +127,40 @@ def build_group(name=GROUP_NAME):
     link(surface, dens.inputs["Mesh"])
     link(sock(GI, "Density"), sock(dens.inputs, "Density"))
     link(sock(GI, "Seed"), sock(dens.inputs, "Seed"))
-    pts_density = store_normal(dens.outputs["Points"], dens.outputs["Normal"], -1050, 250)
+    pts_density = dens.outputs["Points"]
 
-    # ---- Grid: grid over the bounding box in local XY, rays straight down
+    # ---- Grid: laid out across the way the surface faces, rays straight in.
+    # Facing axis = the local axis (X, Y or Z) most of the face area points
+    # along, so ground uses Z and an upright letter or wall uses X or Y.
+    # The surface is turned so that axis becomes Z, gridded, and turned back.
+    f_norm = node("GeometryNodeInputNormal", -2300, -900).outputs["Normal"]
+    f_area = node("GeometryNodeInputMeshFaceArea", -2300, -1000).outputs[0]
+    weighted = node("ShaderNodeVectorMath", -2100, -900, operation="SCALE")
+    absn = node("ShaderNodeVectorMath", -2200, -850, operation="ABSOLUTE")
+    link(f_norm, absn.inputs[0]); link(absn.outputs["Vector"], weighted.inputs[0])
+    link(f_area, sock(weighted.inputs, "Scale"))
+    facing = node("GeometryNodeAttributeStatistic", -1950, -900, data_type="FLOAT_VECTOR", domain="FACE")
+    link(surface, facing.inputs["Geometry"])
+    link(weighted.outputs["Vector"], sock(facing.inputs, "Attribute", "VECTOR"))
+    fxyz = node("ShaderNodeSeparateXYZ", -1800, -900)
+    link(sock(facing.outputs, "Sum", "VECTOR"), fxyz.inputs[0])
+    ax, ay, az = fxyz.outputs["X"], fxyz.outputs["Y"], fxyz.outputs["Z"]
+    is_x = math_("MULTIPLY", -1550, -850, math_("GREATER_THAN", -1650, -800, ax, ay), math_("GREATER_THAN", -1650, -900, ax, az))
+    is_y = math_("MULTIPLY", -1550, -1000, math_("SUBTRACT", -1650, -1000, 1.0, is_x), math_("GREATER_THAN", -1650, -1050, ay, az))
+    face_euler = node("ShaderNodeCombineXYZ", -1400, -900)
+    link(math_("MULTIPLY", -1500, -950, is_y, -math.pi / 2), face_euler.inputs["X"])  # Z -> Y
+    link(math_("MULTIPLY", -1500, -850, is_x, math.pi / 2), face_euler.inputs["Y"])   # Z -> X
+    to_face = node("FunctionNodeEulerToRotation", -1300, -900)
+    link(face_euler.outputs[0], to_face.inputs[0])
+    from_face = node("FunctionNodeInvertRotation", -1200, -950)
+    link(to_face.outputs[0], from_face.inputs[0])
+    flat = node("GeometryNodeTransform", -1700, -200)
+    link(surface, flat.inputs["Geometry"])
+    link(from_face.outputs[0], sock(flat.inputs, "Rotation"))
+    surface_g = flat.outputs[0]
+
     bb = node("GeometryNodeBoundBox", -1550, -200)
-    link(surface, bb.inputs["Geometry"])
+    link(surface_g, bb.inputs["Geometry"])
     size = node("ShaderNodeVectorMath", -1350, -150, operation="SUBTRACT")
     link(bb.outputs["Max"], size.inputs[0]); link(bb.outputs["Min"], size.inputs[1])
     centre = node("ShaderNodeVectorMath", -1350, -300, operation="ADD")
@@ -186,7 +207,7 @@ def build_group(name=GROUP_NAME):
     link(top.outputs["Vector"], sock(m2p.inputs, "Position"))
 
     ray = node("GeometryNodeRaycast", 450, -450)
-    link(surface, ray.inputs["Target Geometry"])
+    link(surface_g, ray.inputs["Target Geometry"])
     # Points exactly on the surface's outer edge can miss by a rounding error,
     # so cast each ray from a hair (0.0001) toward the middle of the bounds.
     ray_pos = node("GeometryNodeInputPosition", 0, -700).outputs[0]
@@ -209,11 +230,13 @@ def build_group(name=GROUP_NAME):
     keep = node("GeometryNodeDeleteGeometry", 650, -200, domain="POINT")
     link(m2p.outputs["Points"], keep.inputs["Geometry"])
     link(miss.outputs[0], keep.inputs["Selection"])
-    g_n = store_normal(keep.outputs[0], ray.outputs["Hit Normal"], 850, -200)
     onto = node("GeometryNodeSetPosition", 1000, -200)
-    link(g_n, onto.inputs["Geometry"])
+    link(keep.outputs[0], onto.inputs["Geometry"])
     link(ray.outputs["Hit Position"], sock(onto.inputs, "Position"))
-    pts_grid = onto.outputs[0]
+    unflat = node("GeometryNodeTransform", 1100, -200)
+    link(onto.outputs[0], unflat.inputs["Geometry"])
+    link(to_face.outputs[0], sock(unflat.inputs, "Rotation"))
+    pts_grid = unflat.outputs[0]
 
     # ---- Distribution menu
     dist_sw = node("GeometryNodeMenuSwitch", 1150, 300, data_type="GEOMETRY")
@@ -244,10 +267,14 @@ def build_group(name=GROUP_NAME):
     source_sock.default_value = "Object"
 
     # ---- Orientation: +Z along the stored surface normal, or upright
-    n_attr = node("GeometryNodeInputNamedAttribute", 1150, -100, data_type="FLOAT_VECTOR")
-    sock(n_attr.inputs, "Name").default_value = NORMAL_ATTR
+    # surface normal under each point (no stored attribute, so an empty
+    # result never warns)
+    n_samp = node("GeometryNodeSampleNearestSurface", 1150, -100, data_type="FLOAT_VECTOR")
+    link(surface, n_samp.inputs["Mesh"])
+    link(node("GeometryNodeInputNormal", 1000, -150).outputs["Normal"], sock(n_samp.inputs, "Value", "VECTOR"))
+    link(node("GeometryNodeInputPosition", 1000, -250).outputs[0], sock(n_samp.inputs, "Sample Position"))
     align = node("FunctionNodeAlignRotationToVector", 1300, -100, axis="Z")
-    link(sock(n_attr.outputs, "Attribute", "VECTOR"), sock(align.inputs, "Vector"))
+    link(sock(n_samp.outputs, "Value", "VECTOR"), sock(align.inputs, "Vector"))
     rot_sw = node("GeometryNodeSwitch", 1450, -100, input_type="ROTATION")
     link(sock(GI, "Align to Surface"), rot_sw.inputs["Switch"])
     link(align.outputs[0], rot_sw.inputs["True"])
@@ -299,9 +326,7 @@ def build_group(name=GROUP_NAME):
          sock(sc.inputs, "Scale"))
     sock(sc.inputs, "Local Space").default_value = True
 
-    rm = node("GeometryNodeRemoveAttribute", 2200, 300)
-    link(sc.outputs[0], rm.inputs["Geometry"])
-    sock(rm.inputs, "Name").default_value = NORMAL_ATTR
+    rm = sc
 
     realize = node("GeometryNodeRealizeInstances", 2350, 450)
     link(rm.outputs[0], realize.inputs["Geometry"])

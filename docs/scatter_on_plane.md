@@ -41,11 +41,16 @@ Only the settings for the chosen mode are used; Blender greys out the others.
 
 ## Tips
 
-- **Grid on uneven ground:** grid points are laid out in the surface object's own X/Y and
-  dropped straight down (its local -Z) onto the faces, so the spacing is even when seen from
-  above. Points that miss the surface (holes, outside an irregular outline, or jittered
-  past the outer edge) are skipped.
-  To turn the grid, rotate the surface object.
+- **Which way the grid faces:** the grid is laid out across whichever of the surface
+  object's own axes (X, Y or Z) most of its faces point along, and dropped straight onto the
+  surface along that axis. Ground lying flat uses Z; an upright letter or a wall uses X or Y.
+  So the spacing is even as seen from the front, and on a thick object only the side facing
+  the positive direction of that axis (+X, +Y or +Z) gets copies. Points that miss the surface (holes, outside an irregular outline, or
+  jittered past the outer edge) are skipped. To turn the grid, rotate the surface object.
+- **Thick objects with Random or Density:** those modes use every face, so a thick letter gets
+  copies on its front, back and sides. Use Grid to cover only the front.
+- **Tiny spacing on a big surface:** the number of copies grows with the square of
+  1 / spacing, so start with a larger Grid Spacing or Minimum Distance and reduce it.
 - **Random mode and big areas:** a very small Minimum Distance on a very large surface
   makes a lot of copies; raise it first if Blender slows down.
 - **Size of the copies vs. distance:** the distance is measured between the copies' origins.
