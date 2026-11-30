@@ -22,17 +22,11 @@ from ._common import sock, set_menu
 GROUP_NAME = "Scatter on Plane"
 # Bump when the node tree changes, so files built with an older version get
 # their node group rebuilt (existing modifiers keep their settings).
-GROUP_VERSION = 2
+GROUP_VERSION = 3
 
 
 def get_or_build_group():
-    old = next((g for g in bpy.data.node_groups if g.get(_common.ID_KEY) == GROUP_NAME), None)
-    if old and old.get(_common.VERSION_KEY) == GROUP_VERSION:
-        return old
-    ng = build_group(GROUP_NAME + ".new" if old else GROUP_NAME)
-    if old:
-        _common.replace_group(old, ng)
-    return ng
+    return _common.get_tagged_group(GROUP_NAME, GROUP_VERSION, build_group)
 
 
 def build_group(name=GROUP_NAME):
@@ -74,8 +68,9 @@ def build_group(name=GROUP_NAME):
         "Random spin around each copy's own Z axis, from 0 up to this angle", subtype="ANGLE")
     inp("Rotation", "NodeSocketRotation", desc="Extra rotation for every copy, in its own local space")
     inp("Position Offset", "NodeSocketVector", (0.0, 0.0, 0.0),
-        desc="Move every copy in its own frame (Z = along the surface normal when aligned); "
-             "not affected by Scale", subtype="TRANSLATION")
+        desc="In the surface object's axes. Grid: the two axes across the surface slide the grid "
+             "pattern (copies stay on the surface). All modes: the axis the surface faces lifts "
+             "copies off the surface along its normal (negative sinks them)", subtype="TRANSLATION")
     inp("Scale", "NodeSocketFloat", 1.0, 0.0, 1e6)
     inp("Random Scale", "NodeSocketFloat", 0.0, 0.0, 1.0, "0 = uniform, 1 = scale varies from 0 to 2x", subtype="FACTOR")
     inp("Keep Surface", "NodeSocketBool", True, desc="Also output the surface the copies are scattered on")
@@ -169,9 +164,11 @@ def build_group(name=GROUP_NAME):
     link(size.outputs["Vector"], size_xyz.inputs[0])
     sp = math_("MAXIMUM", -1350, -450, sock(GI, "Grid Spacing"), 0.001)
 
+    # one spare row/column on each side, so sliding the grid (Position Offset)
+    # never leaves a strip uncovered; spare points that miss are dropped
     def grid_axis(axis, y):
         count = math_("ADD", -900, y, math_("FLOOR", -1000, y, math_("ADD", -1050, y,
-                      math_("DIVIDE", -1100, y, size_xyz.outputs[axis], sp), 1e-4)), 1.0)
+                      math_("DIVIDE", -1100, y, size_xyz.outputs[axis], sp), 1e-4)), 3.0)
         return count, math_("MULTIPLY", -800, y, math_("SUBTRACT", -850, y, count, 1.0), sp)
 
     nx, sx = grid_axis("X", -150)
@@ -193,8 +190,22 @@ def build_group(name=GROUP_NAME):
     pos = node("GeometryNodeInputPosition", -650, -350)
     p1 = node("ShaderNodeVectorMath", -300, -350, operation="ADD")
     link(pos.outputs[0], p1.inputs[0]); link(half_centre.outputs["Vector"], p1.inputs[1])
+    # Position Offset, turned into grid space: X/Y slide the grid pattern
+    # (wrapped to within half a spacing, since a whole spacing looks the same)
+    off_g = node("FunctionNodeRotateVector", -650, -800)
+    link(sock(GI, "Position Offset"), sock(off_g.inputs, "Vector"))
+    link(from_face.outputs[0], sock(off_g.inputs, "Rotation"))
+    off_gxyz = node("ShaderNodeSeparateXYZ", -500, -800)
+    link(off_g.outputs[0], off_gxyz.inputs[0])
+    half_sp = math_("MULTIPLY", -500, -950, sp, 0.5)
+    neg_half_sp = math_("MULTIPLY", -500, -1000, sp, -0.5)
+    slide = node("ShaderNodeCombineXYZ", -300, -800)
+    link(math_("WRAP", -400, -750, off_gxyz.outputs["X"], half_sp, neg_half_sp), slide.inputs["X"])
+    link(math_("WRAP", -400, -850, off_gxyz.outputs["Y"], half_sp, neg_half_sp), slide.inputs["Y"])
+    p1s = node("ShaderNodeVectorMath", -200, -350, operation="ADD")
+    link(p1.outputs["Vector"], p1s.inputs[0]); link(slide.outputs[0], p1s.inputs[1])
     p2 = node("ShaderNodeVectorMath", -150, -400, operation="ADD")
-    link(p1.outputs["Vector"], p2.inputs[0]); link(jit_v.outputs["Vector"], p2.inputs[1])
+    link(p1s.outputs["Vector"], p2.inputs[0]); link(jit_v.outputs["Vector"], p2.inputs[1])
     p2_xyz = node("ShaderNodeSeparateXYZ", 0, -400)
     link(p2.outputs["Vector"], p2_xyz.inputs[0])
     max_xyz = node("ShaderNodeSeparateXYZ", -1200, -50)
@@ -291,11 +302,16 @@ def build_group(name=GROUP_NAME):
     link(sock(pick.outputs, "Value", "INT"), sock(iop.inputs, "Instance Index"))
     link(rot_sw.outputs[0], sock(iop.inputs, "Rotation"))
 
-    # offset in the copy's own frame, before spin and scale
-    trans = node("GeometryNodeTranslateInstances", 1600, 300)
-    link(iop.outputs["Instances"], trans.inputs["Instances"])
-    link(sock(GI, "Position Offset"), sock(trans.inputs, "Translation"))
-    sock(trans.inputs, "Local Space").default_value = True
+    # Position Offset along the facing axis: lift off the surface along its
+    # normal (not affected by Scale; the other two axes slide the grid above)
+    lift = node("GeometryNodeTranslateInstances", 1600, 300)
+    link(iop.outputs["Instances"], lift.inputs["Instances"])
+    lift_v = node("ShaderNodeVectorMath", 1500, 150, operation="SCALE")
+    link(sock(n_samp.outputs, "Value", "VECTOR"), lift_v.inputs[0])
+    link(off_gxyz.outputs["Z"], sock(lift_v.inputs, "Scale"))
+    link(lift_v.outputs["Vector"], sock(lift.inputs, "Translation"))
+    sock(lift.inputs, "Local Space").default_value = False
+    trans = lift
 
     # random spin around local Z
     spin_r = node("FunctionNodeRandomValue", 1450, 50, data_type="FLOAT")

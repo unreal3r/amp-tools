@@ -34,7 +34,7 @@ Only the settings for the chosen mode are used; Blender greys out the others.
 | **Align to Surface** | On: each copy's **+Z** points along the surface normal (good for slopes). Off: copies stay upright. |
 | **Random Rotation** | Random spin around each copy's own Z axis, from 0° up to this angle. 360° = fully random. |
 | **Rotation** | Extra rotation for every copy, in its own local space. |
-| **Position Offset** | Moves every copy in its own frame. With **Align to Surface** on, **Z** moves it along the surface normal (e.g. sink rocks slightly with a negative Z). **Scale** doesn't change the distance. |
+| **Position Offset** | In the surface object's own axes. **Grid:** the two axes across the surface slide the grid pattern itself, so copies move to new spots but stay on the surface (and the outline still trims them); sliding by a whole Grid Spacing looks the same as 0. **All modes:** the axis the surface faces (Z for ground, X or Y for an upright letter or wall) lifts copies off the surface along its normal; negative sinks them. **Scale** doesn't change the distance. Random and Density patterns can't be slid; change **Seed** instead. |
 | **Scale** / **Random Scale** | Size of the copies; Random Scale 0 = all the same, 1 = sizes vary from 0 to 2x **Scale**. |
 | **Keep Surface** | Also show the surface (on by default). |
 | **Realize** | Turn the copies into real mesh, needed for export or for modifiers further down the stack. |

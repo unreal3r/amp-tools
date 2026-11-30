@@ -17,6 +17,29 @@ def replace_group(old, new):
     new.name = name
 
 
+def get_tagged_group(group_id, version, build):
+    """
+    Return the current AMP Tools copy of node group `group_id`, creating it with
+    `build(name)` if needed. Every outdated AMP Tools copy in the file is
+    replaced by it (their modifiers keep their settings). Copies are found by
+    tag, so a same-named group AMP Tools didn't make is never touched.
+    """
+    tagged = [g for g in bpy.data.node_groups if g.get(ID_KEY) == group_id]
+    current = next((g for g in tagged if g.get(VERSION_KEY) == version), None)
+    outdated = [g for g in tagged if g is not current]
+    if current is None:
+        current = build(group_id + ".new" if outdated else group_id)
+        current[ID_KEY] = group_id
+        current[VERSION_KEY] = version
+    for old in outdated:
+        name = old.name
+        old.user_remap(current)
+        bpy.data.node_groups.remove(old)
+        if current.name != group_id and name == group_id:
+            current.name = group_id
+    return current
+
+
 def get_bundled_group(blend_file, group_name, version):
     """
     Return AMP Tools' copy of `group_name`, appending it from assets/<blend_file>.

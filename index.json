@@ -8,7 +8,7 @@
       "id": "amp_tools",
       "name": "AMP Tools",
       "tagline": "One-click Blender tools for placing, scattering and wrapping",
-      "version": "0.3.3",
+      "version": "0.3.4",
       "type": "add-on",
       "maintainer": "unreal3r",
       "license": [
@@ -27,9 +27,9 @@
         "Modeling",
         "Object"
       ],
-      "archive_url": "https://github.com/unreal3r/amp-tools/releases/download/v0.3.3/amp_tools-0.3.3.zip",
-      "archive_size": 83394,
-      "archive_hash": "sha256:67b44f2c3323928f58a4181e454d4d59f910b315092d549fef9cbddf62bfeaf6"
+      "archive_url": "https://github.com/unreal3r/amp-tools/releases/download/v0.3.4/amp_tools-0.3.4.zip",
+      "archive_size": 83974,
+      "archive_hash": "sha256:6697df0e09db49a2f348717c52bdcb4dd8854c3e09c2e1ce6b754f51eacc8389"
     }
   ]
 }
